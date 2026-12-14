@@ -248,6 +248,22 @@ class StoreTests(Fixture):
         self.store.cleanup(apply=True, now=self.now)
         self.assertFalse((self.store.trash / old).exists())
 
+    def test_cleanup_removes_only_expired_unfinished_uploads(self):
+        old = self.store.begin(identifier(), None)
+        fresh = self.store.begin(identifier(), None)
+        broken = self.store.begin(identifier(), None)
+        run = read_json(self.store.staging / old / "run.json")
+        run["started_at"] = (self.now - dt.timedelta(days=8)).isoformat()
+        write_json(self.store.staging / old / "run.json", run)
+        (self.store.staging / broken / "run.json").unlink()
+        plan = self.store.cleanup(now=self.now)
+        self.assertEqual({u["snapshot_id"]: u["action"] for u in plan["uploads"]},
+                         {old: "delete", fresh: "keep", broken: "keep"})
+        self.assertTrue((self.store.staging / old).exists())
+        self.store.cleanup(apply=True, now=self.now)
+        self.assertEqual(sorted(p.name for p in self.store.staging.iterdir()), sorted([fresh, broken]))
+        self.assertEqual(list(self.store.trash.iterdir()), [])
+
     def test_nested_mount_detection_before_deletion(self):
         old = self.completed(age=8)
         self.completed()

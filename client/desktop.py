@@ -25,6 +25,9 @@ OPERATIONS = dict(backup="Sao lưu", restore="Khôi phục", verify="Xác minh",
                   status="Đọc danh sách", cleanup="Kiểm tra thời hạn", history="Xem lịch sử")
 OPERATIONS["list-files"] = "Duyệt phiên"
 OPERATIONS["cleanup-delete"] = "Xóa bản hết hạn"
+OPERATIONS["cleanup-staging"] = "Xóa lần tải lên dở"
+# Lịch mẫu chạy mỗi ngày: quá một ngày rưỡi không có bản mới là đáng kiểm tra.
+STALE_AFTER = dt.timedelta(hours=36)
 STATES = dict(success="Thành công", failed="Thất bại", started="Bắt đầu",
               verified="Đã đối chiếu", skipped="Đã bỏ qua", corrupt="Dòng hỏng",
               unfinished="Chưa hoàn tất")
@@ -93,6 +96,20 @@ def snapshot_time(snapshot_id):
     return local_time(moment.replace(tzinfo=dt.timezone.utc).isoformat())
 
 
+def freshness(rows, now=None):
+    """Trả về (câu mô tả lần sao lưu gần nhất, có cần cảnh báo hay không)."""
+    if not rows:
+        return "Chưa có bản sao lưu nào.", True
+    latest = max(dt.datetime.fromisoformat(row["completed_at"]) for row in rows)
+    age = (now or dt.datetime.now(dt.timezone.utc)) - latest
+    hours = max(0, int(age.total_seconds() // 3600))
+    ago = "dưới 1 giờ trước" if hours < 1 else f"{hours} giờ trước" if hours < 48 else f"{hours // 24} ngày trước"
+    text = f"Sao lưu gần nhất: {local_time(latest.isoformat())} ({ago})."
+    if age > STALE_AFTER:
+        return text + " Đã lâu chưa có bản mới, hãy kiểm tra lịch sao lưu.", True
+    return text, False
+
+
 def group_events(events):
     """Gộp các bản ghi của cùng một thao tác và bỏ những lần chỉ xem thành công."""
     merged = {}
@@ -135,6 +152,7 @@ def event_text(event):
         ("Vùng tạm còn lại", event.get("restore_staging")),
         ("Số phiên đã xóa", sum(d.get("deleted", False) for d in result["decisions"])
          if "decisions" in result else None),
+        ("Symlink đã bỏ qua", ", ".join(result["skipped"]) if result.get("skipped") else None),
         ("Đã công bố", PUBLISHED.get(published) if status == "failed" else None),
         ("Lỗi", event.get("error")),
         ("Dòng trong nhật ký", event.get("line")),
@@ -219,6 +237,7 @@ class DesktopApp:
         self.nav = []
         self.controls = []
         self.history_rows = {}
+        self.skipped = {}
         self.snap_caption = tk.StringVar(root, "Chưa tải danh sách.")
         self.history_caption = tk.StringVar(root, "Chọn nơi đọc nhật ký.")
         self.retention_caption = tk.StringVar(root, "Xem bản sao nào sẽ được giữ hoặc hết hạn.")
@@ -327,6 +346,9 @@ class DesktopApp:
         ttk.Label(page, text="Nguồn sao lưu", style="Muted.TLabel").pack(anchor="w")
         ttk.Label(page, textvariable=self.origin, wraplength=550, font=(self.family, 12, "bold")
                   ).pack(anchor="w", pady=(3, 14))
+        self.fresh_caption = tk.StringVar(self.root)
+        self.fresh_label = ttk.Label(page, textvariable=self.fresh_caption, style="Muted.TLabel", wraplength=550)
+        self.fresh_label.pack(anchor="w", pady=(0, 10))
         row = ttk.Frame(page)
         row.pack(fill="x", pady=(0, 8))
         ttk.Label(row, textvariable=self.snap_caption, style="Muted.TLabel").pack(side="left")
@@ -422,6 +444,8 @@ class DesktopApp:
         for tree in (self.snapshots, self.events, self.retention):
             tree.delete(*tree.get_children())
         self.history_rows.clear()
+        self.skipped.clear()
+        self.fresh_caption.set("")
         self.snap_caption.set("Chưa tải danh sách.")
         self.history_caption.set("Chọn nơi đọc nhật ký.")
         self.retention_caption.set("Xem bản sao nào sẽ được giữ hoặc hết hạn.")
@@ -462,7 +486,10 @@ class DesktopApp:
 
     def _selection_changed(self):
         selected = self.snapshots.selection()
-        self.selected.set(f"Mã phiên   {selected[0]}" if selected else "Chọn một phiên trong danh sách.")
+        text = f"Mã phiên   {selected[0]}" if selected else "Chọn một phiên trong danh sách."
+        if selected and self.skipped.get(selected[0]):
+            text += f"   ·   bỏ qua {self.skipped[selected[0]]} symlink"
+        self.selected.set(text)
         self._states()
 
     def report(self, message, detail="", *, error=False):
@@ -520,16 +547,21 @@ class DesktopApp:
         except (TypeError, ValueError, KeyError, BackupError, tk.TclError) as exc:
             self.report("Không đọc được kết quả thao tác. Hãy kiểm tra lịch sử.", str(exc), error=True)
 
-    def refresh(self, notice="", preferred_id=None):
+    def refresh(self, notice="", preferred_id=None, extra=()):
         def loaded(data):
             old = self.snapshots.selection()
             self.snapshots.delete(*self.snapshots.get_children())
             rows = data["snapshots"]
+            self.skipped.clear()
             for item in reversed(rows):
                 sid = check_id(item["snapshot_id"])
+                self.skipped[sid] = len(item.get("skipped", ()))
                 self.snapshots.insert("", "end", iid=sid, values=(
                     local_time(item["completed_at"]), item["files"], size_text(item["bytes"]),
                     STATES.get(item["verification"], item["verification"])))
+            note, warn = freshness(rows)
+            self.fresh_caption.set(note)
+            self.fresh_label.configure(foreground="#9d2e26" if warn else MUTED)
             self.snap_caption.set(f"{len(rows)} phiên đã hoàn tất" if rows else "Kho trống. Chọn “Sao lưu ngay” để tạo phiên đầu.")
             for sid in (preferred_id, *old, data.get("latest")):
                 if sid and self.snapshots.exists(sid):
@@ -545,7 +577,7 @@ class DesktopApp:
             damaged = data.get("damaged") or []  # máy chủ bản cũ không gửi trường này
             if damaged:
                 status += f" Có {len(damaged)} mục hỏng trong kho, xem Chi tiết."
-            self.report(status, "\n".join([*staging, *(f"{d['name']}: {d['error']}" for d in damaged)]),
+            self.report(status, "\n".join([*extra, *staging, *(f"{d['name']}: {d['error']}" for d in damaged)]),
                         error=bool(damaged))
         def refresh_failed(error):
             if notice:
@@ -560,7 +592,12 @@ class DesktopApp:
         self.open_view(0, load=False)
         def completed(data):
             sid = check_id(data["snapshot_id"])
-            self.refresh(f"Đã sao lưu phiên {sid}.", preferred_id=sid)
+            skipped = data.get("skipped") or []
+            notice, extra = f"Đã sao lưu phiên {sid}.", ()
+            if skipped:
+                notice += f" Bỏ qua {len(skipped)} symlink, xem Chi tiết."
+                extra = ("Symlink không được sao lưu:", *skipped)
+            self.refresh(notice, preferred_id=sid, extra=extra)
         self._run(["backup"], "Đang sao lưu dữ liệu…", completed)
 
     def verify(self):
@@ -678,7 +715,17 @@ class DesktopApp:
                 self.retention.insert("", "end", values=(
                     local_time(row["completed_at"]), "Xóa" if delete else "Giữ",
                     reasons.get(row["reason"], row["reason"]), row["snapshot_id"]))
-            self.retention_caption.set(f"Thời hạn {data['retention_days']} ngày · {count} phiên dự kiến xóa.")
+            stale = 0
+            for row in data.get("uploads", ()):  # máy chủ bản cũ không gửi trường này
+                delete = row["action"] == "delete"
+                stale += int(delete)
+                self.retention.insert("", "end", values=(
+                    local_time(row["started_at"]), "Xóa" if delete else "Giữ",
+                    {"abandoned": "Tải lên dở dang", "unreadable": "Không đọc được",
+                     "within-retention": "Dở dang, còn hạn"}.get(row["reason"], row["reason"]),
+                    row["snapshot_id"]))
+            self.retention_caption.set(f"Thời hạn {data['retention_days']} ngày · {count} phiên dự kiến xóa."
+                                       + (f" · {stale} lần tải lên dở sẽ bị xóa." if stale else ""))
             self.report("Đã xem trước chính sách. Chưa xóa dữ liệu.")
         self._run(["cleanup", "--dry-run"], "Đang kiểm tra thời hạn lưu…", loaded)
 

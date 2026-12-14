@@ -107,7 +107,7 @@ def overlap(a, b):
 
 CLIENT_DEFAULTS = {
     "SSH_PORT": 22, "VERIFY_CHECKSUM": True, "COMPRESSION": False,
-    "TIMEOUT_SECONDS": 300,
+    "TIMEOUT_SECONDS": 300, "SKIP_SYMLINKS": False,
 }
 CLIENT_REQUIRED = {
     "CLIENT_ID", "BACKUP_SOURCE", "SSH_HOST", "SSH_USER", "SSH_IDENTITY",
@@ -138,7 +138,7 @@ def load_config(filename, role):
     if not isinstance(cfg["CLIENT_ID"], str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", cfg["CLIENT_ID"]):
         raise BackupError("CLIENT_ID gồm 1-64 chữ cái, chữ số, '_' hoặc '-'", 2)
     for key, value in cfg.items():
-        if key in ("VERIFY_CHECKSUM", "COMPRESSION"):
+        if key in ("VERIFY_CHECKSUM", "COMPRESSION", "SKIP_SYMLINKS"):
             if type(value) is not bool:
                 raise BackupError(f"{key} phải là true hoặc false", 2)
         elif key in ("SSH_PORT", "RETENTION_DAYS", "TIMEOUT_SECONDS"):

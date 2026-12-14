@@ -324,6 +324,20 @@ class WorkflowTests(Fixture):
         self.assertEqual(message.count(snapshot), 1)
         self.assertNotIn("published", message)
 
+    def test_skip_symlinks_is_opt_in_and_reported(self):
+        (self.source / "f").write_text("data")
+        (self.source / "sub").mkdir()
+        (self.source / "sub" / "liên kết").symlink_to(self.base)
+        (self.source / "dangling").symlink_to("không-tồn-tại")
+        with self.assertRaisesRegex(BackupError, "SKIP_SYMLINKS"):
+            self.client.execute("backup")
+        self.client_cfg["SKIP_SYMLINKS"] = True
+        result = self.client.execute("backup")
+        self.assertEqual(sorted(result["skipped"]), ["dangling", "sub/liên kết"])
+        self.assertEqual(self.client.execute("status")["snapshots"][0]["skipped"], result["skipped"])
+        restored = Path(self.client.execute("restore", snapshot_id=result["snapshot_id"])["destination"])
+        self.assertEqual(sorted(p.relative_to(restored).as_posix() for p in restored.rglob("*")), ["f", "sub"])
+
     def test_cli_help_configure_and_validation(self):
 
         new = self.base / "generated.conf"

@@ -46,12 +46,17 @@ def session(store):
                 store.event(run_id, operation, "started", snapshot_id=snapshot_id)
             if operation == "backup":
                 expected = request.get("manifest")
+                skipped = request.get("skipped", [])
+                if not isinstance(skipped, list):
+                    raise BackupError("Danh sách mục bỏ qua không hợp lệ", 2)
+                for name in skipped:
+                    relative_path(name)
                 snapshot_id = store.begin(run_id, expected)
                 send(sys.stdout.buffer, {"ok": True, "snapshot_id": snapshot_id})
                 finish = receive(sys.stdin.buffer, store.cfg["TIMEOUT_SECONDS"])
                 if finish.get("action") != "finish" or finish.get("transfer_exit") != 0:
                     raise BackupError("Truyền dữ liệu sao lưu chưa hoàn tất", 4)
-                result = store.finish(snapshot_id, expected)
+                result = store.finish(snapshot_id, expected, skipped)
                 published = True
             elif operation == "restore":
                 path, meta = store.snapshot(snapshot_id)

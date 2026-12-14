@@ -137,8 +137,10 @@ def edit_config(parent, current_path: str) -> str | None:
     row(data, 3, "Tệp nhật ký", "LOG_FILE", (("Thư mục…", "log"),))
     ttk.Checkbutton(data, text="Đối chiếu SHA-256 với nguồn khi sao lưu",
                     variable=fields["VERIFY_CHECKSUM"]).grid(row=4, column=0, columnspan=4, sticky="w", pady=(10, 0))
+    ttk.Checkbutton(data, text="Bỏ qua symlink thay vì dừng sao lưu",
+                    variable=fields["SKIP_SYMLINKS"]).grid(row=5, column=0, columnspan=4, sticky="w")
     ttk.Label(data, text="Chọn thư mục khôi phục và nơi lưu nhật ký đã tồn tại, nằm ngoài nguồn sao lưu.",
-              wraplength=465).grid(row=5, column=0, columnspan=4, sticky="w", pady=(8, 0))
+              wraplength=465).grid(row=6, column=0, columnspan=4, sticky="w", pady=(8, 0))
 
     ssh = add_page("Kết nối SSH")
     row(ssh, 0, "Máy chủ (IP hoặc DNS)", "SSH_HOST")

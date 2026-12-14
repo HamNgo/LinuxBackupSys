@@ -124,7 +124,7 @@ class Store:
         })
         return snapshot_id
 
-    def finish(self, snapshot_id, expected):
+    def finish(self, snapshot_id, expected, skipped=()):
         stage = contained(self.staging, self.staging / check_id(snapshot_id))
         run = read_json(stage / "run.json")
         manifest = scan(stage / "payload")
@@ -138,6 +138,8 @@ class Store:
             "publication": "complete", "files": sum(e["type"] == "file" for e in manifest["entries"].values()),
             "bytes": sum(e.get("size", 0) for e in manifest["entries"].values()),
         }
+        if skipped:
+            meta["skipped"] = list(skipped)  # symlink không có trong bản sao này
         # Ghi hẳn dữ liệu nhận được xuống đĩa trước khi công bố. Không sửa bản đã hoàn tất.
         for base, dirs, files in os.walk(stage / "payload", topdown=False):
             for name in files:
@@ -173,9 +175,13 @@ class Store:
             decisions.append({"snapshot_id": snapshot_id, "completed_at": meta["completed_at"],
                               "path": str(self.snapshots / snapshot_id), "action": "delete" if remove else "keep",
                               "reason": reason, "deleted": False})
+        uploads = self._stale_uploads(cutoff)
         # Kiểm tra mọi ứng viên trước khi xóa. Từ chối điểm mount lồng và symlink.
         if apply:
             self._purge_trash()
+            for upload in uploads:
+                if upload["action"] == "delete":
+                    self._check_deletion_tree(self.staging / upload["snapshot_id"], self.staging)
             for decision in decisions:
                 if decision["action"] == "delete":
                     path, _ = self.snapshot(decision["snapshot_id"])
@@ -186,19 +192,53 @@ class Store:
                 self.check()
                 path, _ = self.snapshot(decision["snapshot_id"])
                 self._check_deletion_tree(path)
-                # Đưa ra khỏi snapshots/ bằng một thao tác rename rồi mới xóa. Nếu bị
-                # ngắt giữa chừng, không còn bản xóa dở nằm lẫn với các bản hoàn tất.
-                self.trash.mkdir(mode=0o700, exist_ok=True)
-                self._private(self.trash)
-                doomed = self.trash / decision["snapshot_id"]
-                os.rename(path, doomed)
-                sync_dir(self.snapshots)
-                sync_dir(self.trash)
-                self._remove_tree(doomed)
+                self._discard(path)
                 decision["deleted"] = True
                 self.event(decision["snapshot_id"], "cleanup-delete", "success", snapshot_id=decision["snapshot_id"])
+        if apply:
+            for upload in uploads:
+                if upload["action"] != "delete":
+                    continue
+                self.check()
+                path = self.staging / upload["snapshot_id"]
+                self._check_deletion_tree(path, self.staging)
+                self._discard(path)
+                upload["deleted"] = True
+                self.event(upload["snapshot_id"], "cleanup-staging", "success", snapshot_id=upload["snapshot_id"])
         return {"dry_run": not apply, "retention_days": self.cfg["RETENTION_DAYS"],
-                "cutoff": cutoff.isoformat(), "decisions": decisions}
+                "cutoff": cutoff.isoformat(), "decisions": decisions, "uploads": uploads}
+
+    def _stale_uploads(self, cutoff):
+        """Các lần tải lên chưa hoàn tất.
+
+        Dọn dẹp giữ usage lock độc quyền nên lúc này không còn lần truyền nào đang
+        chạy. Chỉ xóa bản đã quá thời hạn lưu; mục không đọc được thì giữ lại.
+        """
+        uploads = []
+        for path in sorted(self.staging.iterdir()):
+            try:
+                check_id(path.name)
+                started = dt.datetime.fromisoformat(read_json(path / "run.json")["started_at"])
+                expired = started < cutoff
+            except (BackupError, OSError, ValueError, KeyError, TypeError):
+                started, expired, reason = None, False, "unreadable"
+            else:
+                reason = "abandoned" if expired else "within-retention"
+            uploads.append({"snapshot_id": path.name, "started_at": started.isoformat() if started else None,
+                            "action": "delete" if expired else "keep", "reason": reason, "deleted": False})
+        return uploads
+
+    def _discard(self, path):
+        # Đưa ra khỏi chỗ cũ bằng một thao tác rename rồi mới xóa. Nếu bị ngắt giữa
+        # chừng, không còn bản xóa dở nằm lẫn với dữ liệu khác.
+        self.trash.mkdir(mode=0o700, exist_ok=True)
+        self._private(self.trash)
+        doomed = self.trash / path.name
+        source = path.parent
+        os.rename(path, doomed)
+        sync_dir(source)
+        sync_dir(self.trash)
+        self._remove_tree(doomed)
 
     def _purge_trash(self):
         """Xóa nốt những bản mà lần dọn trước bỏ dở."""

@@ -51,7 +51,10 @@ class Client:
                 request["local_path"] = str(source)
                 # Vẫn quét khi tắt đối chiếu với nguồn: loại tệp không hỗ trợ
                 # không được phép biến mất âm thầm vì rsync bỏ qua.
-                manifest = scan(source)
+                skipped = [] if self.cfg.get("SKIP_SYMLINKS") else None
+                manifest = scan(source, skipped)
+                if skipped:
+                    request["skipped"] = skipped
                 request["manifest"] = manifest if self.cfg["VERIFY_CHECKSUM"] else None
             elif operation == "restore":
                 relative_path(options.get("path", "."))
@@ -82,6 +85,8 @@ class Client:
                     session.send({"action": "finish", "transfer_exit": 0})
                     result = session.receive()["result"]
                     published = True
+                    if request.get("skipped"):
+                        result = result | {"skipped": request["skipped"]}
                 elif operation == "restore":
                     stage = Path(tempfile.mkdtemp(prefix=".restore-" + run_id + "-", dir=parent))
                     self.transport.transfer("download", options["snapshot_id"], stage,

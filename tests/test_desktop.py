@@ -217,6 +217,16 @@ class DesktopTests(unittest.TestCase):
         self.assertIn(f"Mã phiên: {self.newer}", text)
         self.assertNotIn("snapshot_id", text)
 
+    def test_old_latest_backup_is_flagged(self):
+        import datetime as dt
+        from client.desktop import freshness
+        now = dt.datetime(2026, 12, 14, 12, tzinfo=dt.timezone.utc)
+        row = lambda hours: {"completed_at": (now - dt.timedelta(hours=hours)).isoformat()}
+        self.assertFalse(freshness([row(100), row(3)], now)[1])
+        self.assertTrue(freshness([row(37)], now)[1])
+        self.assertIn("4 ngày trước", freshness([row(100)], now)[0])
+        self.assertTrue(freshness([], now)[1])
+
     def test_browse_snapshot_and_choose_nested_file(self):
 
         from tkinter import ttk

@@ -26,14 +26,17 @@ def file_entry(path):
     return {"type": "file", "size": after.st_size, "mode": stat.S_IMODE(after.st_mode), "sha256": digest}
 
 
-def scan(root):
+def scan(root, skipped=None):
+    """Lập danh mục SHA-256. Nếu truyền skipped, symlink được bỏ qua và ghi vào đó."""
     root = checked_path(root)
     entries = {}
     unsupported = []
 
     def visit(path, name):
         info = path.lstat()
-        if stat.S_ISDIR(info.st_mode):
+        if skipped is not None and stat.S_ISLNK(info.st_mode):
+            skipped.append(name)
+        elif stat.S_ISDIR(info.st_mode):
             checked_path(path)
             if name:
                 entries[name] = {"type": "dir", "mode": stat.S_IMODE(info.st_mode)}
@@ -53,7 +56,8 @@ def scan(root):
     if unsupported:
         more = f" và {len(unsupported) - 10} mục khác" if len(unsupported) > 10 else ""
         raise BackupError(f"Không hỗ trợ symlink và tệp đặc biệt ({len(unsupported)} mục): "
-                          + ", ".join(unsupported[:10]) + more, 2)
+                          + ", ".join(unsupported[:10]) + more
+                          + ". Có thể bật SKIP_SYMLINKS để bỏ qua symlink", 2)
     return {"schema": 1, "algorithm": "sha256", "entries": entries}
 
 
