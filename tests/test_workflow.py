@@ -91,7 +91,7 @@ class WorkflowTests(Fixture):
             path.write_text("after!")
             return transfer(*args, **kwargs)
         with mock.patch.object(self.transport, "transfer", side_effect=mutate):
-            with self.assertRaisesRegex(BackupError, "differs"):
+            with self.assertRaisesRegex(BackupError, "khác với"):
                 self.client.execute("backup")
         self.assertEqual(self.store.list_snapshots(), [])
 
@@ -161,7 +161,7 @@ class WorkflowTests(Fixture):
                 raise OSError("disk full")
             return audit(*args, **kwargs)
         with mock.patch("client.operations.audit", side_effect=broken_log):
-            with self.assertRaisesRegex(BackupError, "published.*True"):
+            with self.assertRaisesRegex(BackupError, "công bố: có"):
                 self.client.execute("backup")
         snapshots = self.store.list_snapshots()
         self.assertEqual(len(snapshots), 1)
@@ -169,11 +169,11 @@ class WorkflowTests(Fixture):
 
     def test_same_host_storage_overlap_is_refused(self):
         self.client_cfg["BACKUP_SOURCE"] = str(self.store.root)
-        with self.assertRaisesRegex(BackupError, "overlaps storage"):
+        with self.assertRaisesRegex(BackupError, "chồng lên kho"):
             self.client.execute("backup")
         self.client_cfg["BACKUP_SOURCE"] = str(self.source)
         snapshot = self.client.execute("backup")["snapshot_id"]
-        with self.assertRaisesRegex(BackupError, "overlaps storage"):
+        with self.assertRaisesRegex(BackupError, "chồng lên kho"):
             self.client.execute("restore", snapshot_id=snapshot, destination=str(self.store.root / "restore"))
         self.assertFalse(list(self.store.root.glob(".restore-*")))
 
@@ -189,7 +189,7 @@ class WorkflowTests(Fixture):
                 raise BackupError("simulated lost commit response", 4)
             return response
         with mock.patch.object(Session, "receive", disconnect):
-            with self.assertRaisesRegex(BackupError, "published=unknown"):
+            with self.assertRaisesRegex(BackupError, "công bố: chưa rõ"):
                 self.client.execute("backup")
         self.assertEqual(len(self.store.list_snapshots()), 1)
         event = history(self.client_cfg["LOG_FILE"])[-1]
@@ -211,8 +211,8 @@ class WorkflowTests(Fixture):
                     break
                 time.sleep(0.02)
             self.assertIsNotNone(child)
-            # Give rsync time to exec and initialize, rather than testing only
-            # the inherited descriptor of a child that has not exec'd yet.
+            # Chờ rsync exec và khởi tạo xong, tránh chỉ kiểm tra mô tả tệp
+            # thừa hưởng của tiến trình con chưa exec.
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline and Path(f"/proc/{child}/comm").read_text().strip() != "rsync":
                 time.sleep(0.02)
@@ -241,7 +241,91 @@ class WorkflowTests(Fixture):
         self.assertEqual((Path(result["destination"]) / name).read_text(), "literal")
         self.assertEqual(len(list(Path(result["destination"]).iterdir())), 1)
 
+    def _unlock_tree(self):
+        # Trả lại quyền ghi để thư mục tạm của bài test xóa được.
+        for base, _, _ in os.walk(self.base):
+            os.chmod(base, 0o700)
+
+    def test_restore_read_only_directories(self):
+        # Lỗi này chỉ lộ ra khi chạy bằng tài khoản thường, root bỏ qua quyền ghi.
+        self.addCleanup(self._unlock_tree)
+        locked = self.source / "chỉ đọc"
+        (locked / "con").mkdir(parents=True)
+        (locked / "con" / "f").write_text("data")
+        (locked / "con").chmod(0o555)
+        locked.chmod(0o555)
+        expected = scan(self.source)
+        snapshot = self.client.execute("backup")["snapshot_id"]
+        whole = Path(self.client.execute("restore", snapshot_id=snapshot)["destination"])
+        verify(whole, expected)
+        part = Path(self.client.execute("restore", snapshot_id=snapshot, path="chỉ đọc")["destination"])
+        self.assertEqual((part / "con" / "f").read_text(), "data")
+        self.assertEqual((part / "con").stat().st_mode & 0o777, 0o555)
+        self.assertFalse(list(self.restore.glob(".restore-*")))
+
+    def test_restore_when_source_root_is_read_only(self):
+        self.addCleanup(self._unlock_tree)
+        (self.source / "f").write_text("data")
+        self.source.chmod(0o555)
+        snapshot = self.client.execute("backup")["snapshot_id"]
+        result = self.client.execute("restore", snapshot_id=snapshot)
+        self.assertEqual((Path(result["destination"]) / "f").read_text(), "data")
+
+    def test_damaged_snapshot_does_not_hide_the_others(self):
+        (self.source / "f").write_text("data")
+        old = self.client.execute("backup")["snapshot_id"]
+        good = self.client.execute("backup")["snapshot_id"]
+        (self.store.snapshots / old / "metadata.json").unlink()
+        status = self.client.execute("status")
+        self.assertEqual([row["snapshot_id"] for row in status["snapshots"]], [good])
+        self.assertEqual(status["latest"], good)
+        self.assertEqual([row["name"] for row in status["damaged"]], [old])
+        # Dọn dẹp vẫn phải dừng khi gặp dữ liệu không nhận dạng được.
+        with self.assertRaises(BackupError):
+            self.client.execute("cleanup", apply=True)
+        self.assertTrue((self.store.snapshots / old).exists())
+
+    def test_torn_history_line_is_reported_and_isolated(self):
+        (self.source / "f").write_text("data")
+        self.client.execute("backup")
+        with self.store.log.open("a", encoding="utf-8") as handle:
+            handle.write('{"time": "2026')
+        self.client.execute("backup")
+        events = self.client.execute("history")["events"]
+        self.assertEqual(len([e for e in events if e["status"] == "corrupt"]), 1)
+        # Sự kiện ghi sau dòng hỏng không bị dính vào dòng đó.
+        self.assertEqual(len([e for e in events
+                              if e["operation"] == "backup" and e["status"] == "success"]), 2)
+
+    def test_read_only_actions_are_not_logged_unless_they_fail(self):
+        (self.source / "f").write_text("data")
+        snapshot = self.client.execute("backup")["snapshot_id"]
+        before = (len(history(self.store.log)), len(history(self.client_cfg["LOG_FILE"])))
+        self.client.execute("status")
+        self.client.execute("history")
+        self.client.execute("list-files", snapshot_id=snapshot)
+        self.client.execute("cleanup", apply=False)
+        self.assertEqual((len(history(self.store.log)), len(history(self.client_cfg["LOG_FILE"]))), before)
+        with self.assertRaises(BackupError):
+            self.client.execute("list-files", snapshot_id=snapshot, path="không có")
+        for log in (self.store.log, self.client_cfg["LOG_FILE"]):
+            self.assertEqual(history(log)[-1]["status"], "failed")
+        # Dọn dẹp thật vẫn được ghi lại.
+        self.client.execute("cleanup", apply=True)
+        self.assertEqual(history(self.store.log)[-1]["operation"], "cleanup")
+
+    def test_errors_are_vietnamese_and_not_repeated(self):
+        (self.source / "f").write_text("data")
+        snapshot = self.client.execute("backup")["snapshot_id"]
+        with self.assertRaises(BackupError) as caught:
+            self.client.execute("restore", snapshot_id=snapshot, path="không có")
+        message = str(caught.exception)
+        self.assertIn("Không có đường dẫn này trong phiên", message)
+        self.assertEqual(message.count(snapshot), 1)
+        self.assertNotIn("published", message)
+
     def test_cli_help_configure_and_validation(self):
+
         new = self.base / "generated.conf"
         cmd = ["bash", str(REPO / "backup-manager.sh")]
         help_result = subprocess.run([*cmd, "--help"], capture_output=True, text=True)

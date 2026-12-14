@@ -11,7 +11,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from client.operations import Client
-from common.core import BackupError, checked_path, history, load_config
+from common.core import BackupError, checked_path, describe, history, load_config
 
 
 def parser():
@@ -73,7 +73,7 @@ def main(argv=None):
         else:
             cfg = load_config(args.config, "client")
             if args.command == "history" and not 1 <= args.limit <= 10000:
-                raise BackupError("History limit must be in 1..10000", 2)
+                raise BackupError("Số dòng lịch sử phải từ 1 đến 10000", 2)
             if args.command == "history" and args.local:
                 result = {"events": history(cfg["LOG_FILE"], args.limit, args.operation)}
             else:
@@ -92,10 +92,10 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=True, indent=2))
         return 0
     except KeyboardInterrupt:
-        print("Interrupted; inspect status/history for incomplete or published runs", file=sys.stderr)
+        print("Đã ngắt. Hãy xem status và history để biết lần chạy đã hoàn tất hay chưa", file=sys.stderr)
         return 130
     except (BackupError, OSError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Lỗi: {describe(exc)}", file=sys.stderr)
         return getattr(exc, "code", 1)
 
 

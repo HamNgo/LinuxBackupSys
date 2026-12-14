@@ -193,7 +193,32 @@ class DesktopTests(unittest.TestCase):
         self.assertEqual(sentinel.read_bytes(), b"keep")
         self.assertTrue(self.app.detail_button.instate(["!disabled"]))
 
+    def test_history_shows_one_vietnamese_row_per_action(self):
+        def event(run, operation, status, **extra):
+            return {"run_id": run, "operation": operation, "status": status,
+                    "time": "2026-11-16T02:00:00+00:00", **extra}
+        self.responses["history"] = {"events": [
+            event("a", "status", "started"), event("a", "status", "success"),
+            event("b", "backup", "started"),
+            event("b", "backup", "success", result={"snapshot_id": self.newer, "files": 2}),
+            event("c", "restore", "started", snapshot_id=self.older),
+            event(self.older, "cleanup-delete", "success", snapshot_id=self.older),
+        ]}
+        self.open_app()
+        self.app.show_history()
+        self.pump_until(lambda: self.issued("history") and not self.app.busy)
+        rows = [self.app.events.item(i, "values") for i in self.app.events.get_children()]
+        self.assertEqual([(row[1], row[3]) for row in rows], [
+            ("Xóa bản hết hạn", "Thành công"), ("Khôi phục", "Chưa hoàn tất"), ("Sao lưu", "Thành công")])
+        self.app.events.selection_set(self.app.events.get_children()[-1])
+        with patch.object(self.app, "details") as shown:
+            self.app.event_details()
+        text = shown.call_args.args[1]
+        self.assertIn(f"Mã phiên: {self.newer}", text)
+        self.assertNotIn("snapshot_id", text)
+
     def test_browse_snapshot_and_choose_nested_file(self):
+
         from tkinter import ttk
         from client.desktop_picker import pick_snapshot_path
 

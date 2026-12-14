@@ -28,14 +28,14 @@ class ManifestTests(Fixture):
         path.write_bytes(b"one")
         manifest = scan(self.source)
         path.write_bytes(b"two")
-        with self.assertRaisesRegex(BackupError, "mismatch"):
+        with self.assertRaisesRegex(BackupError, "khác nội dung"):
             verify(self.source, manifest)
         path.unlink()
-        with self.assertRaisesRegex(BackupError, "missing"):
+        with self.assertRaisesRegex(BackupError, "thiếu"):
             verify(self.source, manifest)
         path.write_bytes(b"one")
         (self.source / "extra").touch()
-        with self.assertRaisesRegex(BackupError, "extra"):
+        with self.assertRaisesRegex(BackupError, "thừa"):
             verify(self.source, manifest)
 
     def test_symlink_and_fifo_rejected(self):
@@ -48,6 +48,17 @@ class ManifestTests(Fixture):
         os.mkfifo(self.source / "pipe")
         with self.assertRaises(BackupError):
             scan(self.source)
+
+    def test_all_unsupported_entries_are_reported_together(self):
+        if os.name != "posix":
+            self.skipTest("Linux object types")
+        for name in ("link-a", "link-b"):
+            (self.source / name).symlink_to(self.base)
+        with self.assertRaises(BackupError) as caught:
+            scan(self.source)
+        self.assertIn("2 mục", str(caught.exception))
+        self.assertIn("link-a", str(caught.exception))
+        self.assertIn("link-b", str(caught.exception))
 
     def test_invalid_manifest_paths_types_and_duplicate_json(self):
         for key in ("../outside", "/outside", "a//b", ".", "a/./b"):
@@ -214,8 +225,28 @@ class StoreTests(Fixture):
         with mock.patch("server.store.shutil.rmtree", side_effect=PermissionError("denied")):
             with self.assertRaises(PermissionError):
                 self.store.cleanup(apply=True, now=self.now)
-        self.assertTrue((self.store.snapshots / old).exists())
+        # Bản xóa lỗi nằm lại trong .trash/ để lần dọn sau xử lý tiếp.
+        self.assertTrue((self.store.trash / old).exists())
         self.assertTrue(self.store.verify(new)["verified"])
+
+    def test_interrupted_deletion_is_finished_by_next_cleanup(self):
+        old = self.completed(age=8)
+        new = self.completed()
+
+        def interrupted(path):
+            (Path(path) / "metadata.json").unlink()
+            raise OSError("mất điện")
+
+        with mock.patch("server.store.shutil.rmtree", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                self.store.cleanup(apply=True, now=self.now)
+        # Bản xóa dở đã rời khỏi snapshots/, danh sách vẫn đọc được.
+        self.assertEqual([m["snapshot_id"] for m in self.store.list_snapshots()], [new])
+        self.assertTrue((self.store.trash / old).exists())
+        self.store.cleanup(now=self.now)  # xem trước không được xóa gì
+        self.assertTrue((self.store.trash / old).exists())
+        self.store.cleanup(apply=True, now=self.now)
+        self.assertFalse((self.store.trash / old).exists())
 
     def test_nested_mount_detection_before_deletion(self):
         old = self.completed(age=8)

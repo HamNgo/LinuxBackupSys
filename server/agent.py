@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SSH entrypoint and rsync wrapper. Run with the dedicated backup account."""
+"""Điểm vào qua SSH và lớp bọc rsync. Chạy bằng tài khoản sao lưu chuyên dụng."""
 from __future__ import annotations
 
 import argparse
@@ -13,7 +13,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from common.core import (BackupError, check_id, checked_path, history, load_config,
+from common.core import (is_read_only, BackupError, check_id, checked_path, describe, history, load_config,
                          lock, machine_id, overlap, read_json, relative_path)
 from common.manifest import subset
 from common.protocol import receive, send
@@ -24,30 +24,33 @@ def session(store):
     request = receive(sys.stdin.buffer, store.cfg["TIMEOUT_SECONDS"])
     operation = request.get("operation")
     if operation not in {"backup", "restore", "verify", "list-files", "cleanup", "status", "history"}:
-        raise BackupError("Unknown operation", 2)
+        raise BackupError("Thao tác không được hỗ trợ", 2)
     if request.get("client_id") != store.cfg["CLIENT_ID"]:
-        raise BackupError("Client identity does not match server configuration", 2)
+        raise BackupError("Mã máy khách không khớp với cấu hình máy chủ", 2)
     run_id = check_id(request.get("run_id"))
     if operation in ("backup", "restore") and request.get("machine_id") == machine_id():
         local = checked_path(request.get("local_path", ""), exists=False)
         if overlap(local, store.root):
-            raise BackupError("Source/restore destination overlaps storage on this machine", 2)
+            raise BackupError("Nguồn hoặc đích khôi phục chồng lên kho lưu trữ trên cùng máy", 2)
     snapshot_id = request.get("snapshot_id")
     published = False
+    # Thao tác chỉ đọc không ghi nhật ký khi thành công, lỗi thì vẫn ghi.
+    quiet = is_read_only(operation, request.get("apply"))
     with contextlib.ExitStack() as stack:
         stack.enter_context(lock(store.usage_lock, exclusive=operation == "cleanup"))
         if operation == "backup":
             stack.enter_context(lock(store.writer_lock, exclusive=True))
         store.check()
         try:
-            store.event(run_id, operation, "started", snapshot_id=snapshot_id)
+            if not quiet:
+                store.event(run_id, operation, "started", snapshot_id=snapshot_id)
             if operation == "backup":
                 expected = request.get("manifest")
                 snapshot_id = store.begin(run_id, expected)
                 send(sys.stdout.buffer, {"ok": True, "snapshot_id": snapshot_id})
                 finish = receive(sys.stdin.buffer, store.cfg["TIMEOUT_SECONDS"])
                 if finish.get("action") != "finish" or finish.get("transfer_exit") != 0:
-                    raise BackupError("Backup transfer did not complete successfully", 4)
+                    raise BackupError("Truyền dữ liệu sao lưu chưa hoàn tất", 4)
                 result = store.finish(snapshot_id, expected)
                 published = True
             elif operation == "restore":
@@ -60,7 +63,7 @@ def session(store):
                                          "source_verification": meta["verification"]})
                 finish = receive(sys.stdin.buffer, store.cfg["TIMEOUT_SECONDS"])
                 if finish.get("action") != "finish" or finish.get("verified") is not True:
-                    raise BackupError("Client restore transfer/verification did not complete", 5)
+                    raise BackupError("Máy khách chưa hoàn tất truyền hoặc kiểm tra bản khôi phục", 5)
                 result = {"snapshot_id": snapshot_id, "verified": True, "path": selection}
             elif operation == "verify":
                 result = store.verify(snapshot_id)
@@ -69,38 +72,42 @@ def session(store):
                 selection = relative_path(request.get("path", "."))
                 manifest, kind = subset(read_json(path / "manifest.json"), selection)
                 if kind != "dir":
-                    raise BackupError("Choose a directory in the snapshot", 2)
+                    raise BackupError("Hãy chọn một thư mục trong phiên", 2)
                 children = [{"name": name, "type": entry["type"]}
                             for name, entry in manifest["entries"].items() if "/" not in name]
                 children.sort(key=lambda entry: (entry["type"] != "dir", entry["name"]))
                 result = {"path": selection, "entries": children}
             elif operation == "cleanup":
                 if type(request.get("apply", False)) is not bool:
-                    raise BackupError("apply must be boolean", 2)
+                    raise BackupError("Giá trị apply phải là true hoặc false", 2)
                 result = store.cleanup(apply=request.get("apply", False))
             elif operation == "history":
                 limit = request.get("limit", 100)
                 if type(limit) is not int or not 1 <= limit <= 10000:
-                    raise BackupError("History limit must be in 1..10000", 2)
+                    raise BackupError("Số dòng lịch sử phải từ 1 đến 10000", 2)
                 result = {"events": history(store.log, limit, request.get("filter_operation"))}
             else:
-                snapshots = store.list_snapshots()
+                # Một bản hỏng không được che mất các bản còn dùng được.
+                snapshots, damaged = store.inspect_snapshots()
                 result = {"client_id": store.cfg["CLIENT_ID"], "snapshots": snapshots,
                           "latest": snapshots[-1]["snapshot_id"] if snapshots else None,
+                          "damaged": [{"name": name, "error": str(error)} for name, error in damaged],
                           "staging": sorted(p.name for p in store.staging.iterdir())}
-            store.event(run_id, operation, "success", snapshot_id=snapshot_id, published=published)
+            if not quiet:
+                store.event(run_id, operation, "success", snapshot_id=snapshot_id, published=published)
             send(sys.stdout.buffer, {"ok": True, "result": result})
         except (BackupError, OSError, ValueError) as exc:
-            # Metadata on disk remains authoritative if history/response fails
-            # after rename. Retain staging for investigation after failures.
+            # Nếu ghi nhật ký hoặc gửi phản hồi lỗi sau khi rename thì metadata trên
+            # đĩa vẫn là căn cứ. Giữ lại vùng tạm để điều tra sau lỗi.
             if operation == "backup" and snapshot_id and (store.snapshots / check_id(snapshot_id)).is_dir():
                 published = True
             try:
                 store.event(run_id, operation, "failed", snapshot_id=snapshot_id,
-                            published=published, error=str(exc))
+                            published=published, error=describe(exc))
             except (OSError, BackupError) as log_exc:
-                print(f"Audit failure: {log_exc}", file=sys.stderr)
-            raise BackupError(f"{exc}; snapshot_id={snapshot_id}; published={published}",
+                print(f"Không ghi được nhật ký: {describe(log_exc)}", file=sys.stderr)
+            note = f"; máy chủ đã công bố phiên {snapshot_id}" if published else ""
+            raise BackupError(describe(exc) + note,
                               getattr(exc, "code", 1)) from exc
 
 
@@ -108,36 +115,36 @@ def rsync(store, args):
     direction, snapshot_id, selection_token, *options = args
     check_id(snapshot_id)
     if direction not in ("upload", "download") or not options or options[0] != "--server":
-        raise BackupError("Invalid rsync wrapper invocation", 2)
+        raise BackupError("Lệnh gọi lớp bọc rsync không hợp lệ", 2)
     remote = "payload" if direction == "upload" else "payload/"
     if len(options) < 3 or options[-2:] != [".", remote]:
-        raise BackupError("Invalid literal remote rsync path", 2)
+        raise BackupError("Đường dẫn rsync từ xa không hợp lệ", 2)
     if ("--sender" in options) != (direction == "download"):
-        raise BackupError("Rsync direction mismatch", 2)
-    # The extra lock is owned for the full data process lifetime, even when
-    # the independent control SSH connection is interrupted.
+        raise BackupError("Chiều truyền rsync không khớp", 2)
+    # Khóa bổ sung được giữ suốt vòng đời tiến trình truyền dữ liệu, kể cả khi
+    # kết nối SSH điều khiển (tách riêng) bị ngắt.
     with lock(store.usage_lock):
         store.check()
         if direction == "upload":
             path = checked_path(store.staging / snapshot_id / "payload")
             if not path.is_relative_to(store.staging):
-                raise BackupError("Invalid staging path")
+                raise BackupError("Đường dẫn vùng tạm không hợp lệ")
             read_json(path.parent / "run.json")
         else:
             snapshot, _ = store.snapshot(snapshot_id)
             try:
                 selection = base64.urlsafe_b64decode(selection_token.encode()).decode("utf-8")
             except (ValueError, UnicodeError) as exc:
-                raise BackupError("Invalid restore selection", 2) from exc
+                raise BackupError("Lựa chọn khôi phục không hợp lệ", 2) from exc
             relative_path(selection)
             _, kind = subset(read_json(snapshot / "manifest.json"), selection)
             path = checked_path(snapshot / "payload" / selection)
             if not path.is_relative_to(snapshot / "payload"):
-                raise BackupError("Restore selection escaped payload", 2)
+                raise BackupError("Lựa chọn khôi phục nằm ngoài dữ liệu của phiên", 2)
             path = str(path if kind == "dir" else path.parent) + "/"
         options[-1] = str(path)
-        # An abrupt wrapper exit must not release the lock while rsync survives.
-        # Pass the parent's usage-lock descriptor via a separate inherited lock.
+        # Lớp bọc thoát đột ngột không được nhả khóa khi rsync còn chạy:
+        # truyền cho tiến trình con một mô tả tệp đang giữ usage lock riêng.
         fd = os.open(store.usage_lock, os.O_RDONLY | os.O_NOFOLLOW)
         import fcntl
         try:
@@ -163,21 +170,21 @@ def main():
             store.check()
             if args.command == "rsync":
                 if len(args.args) < 6:
-                    raise BackupError("Incomplete rsync arguments", 2)
+                    raise BackupError("Thiếu tham số rsync", 2)
                 return rsync(store, args.args)
             session(store)
         return 0
     except (BackupError, OSError, ValueError) as exc:
         if args.command == "session":
             try:
-                send(sys.stdout.buffer, {"ok": False, "error": str(exc), "code": getattr(exc, "code", 1)})
+                send(sys.stdout.buffer, {"ok": False, "error": describe(exc), "code": getattr(exc, "code", 1)})
             except (OSError, BackupError):
-                # Avoid a second BrokenPipeError during interpreter shutdown.
+                # Tránh BrokenPipeError lần nữa khi trình thông dịch tắt.
                 fd = os.open(os.devnull, os.O_WRONLY)
                 os.dup2(fd, sys.stdout.fileno())
                 os.close(fd)
         else:
-            print(f"Error: {exc}", file=sys.stderr)
+            print(f"Lỗi: {describe(exc)}", file=sys.stderr)
         return getattr(exc, "code", 1)
 
 

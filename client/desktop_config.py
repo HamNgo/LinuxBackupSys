@@ -1,4 +1,4 @@
-"""Native client configuration editor. Only the selected configuration is read."""
+"""Cửa sổ soạn cấu hình máy khách. Chỉ đọc đúng cấu hình được chọn."""
 from __future__ import annotations
 
 import json
@@ -7,11 +7,11 @@ from pathlib import Path
 import tempfile
 import tomllib
 
-from common.core import BackupError, checked_path, load_config, sync_dir
+from common.core import BackupError, checked_path, describe, load_config, sync_dir
 
 
 def _template():
-    # Read the shipped example as data. It may be installed read-only under /opt.
+    # Đọc tệp mẫu đi kèm như dữ liệu. Tệp có thể được cài chỉ đọc trong /opt.
     with Path(__file__).with_name("client.conf.example").open("rb") as source:
         values = tomllib.load(source)
     home = str(Path.home())
@@ -21,7 +21,7 @@ def _template():
 
 
 def _save_new(target, values):
-    """Publish a private, CLI-validated file without replacing an existing path."""
+    """Công bố tệp riêng tư đã được CLI kiểm tra, không thay thế đường dẫn đã có."""
     target = checked_path(target, exists=False)
     if target.exists():
         raise BackupError("Tên tệp đã tồn tại. Hãy chọn tên mới.")
@@ -38,7 +38,7 @@ def _save_new(target, values):
             os.fsync(handle.fileno())
         load_config(temporary, "client")
         if os.name == "nt":
-            # Windows rename already refuses a destination created by another process.
+            # Trên Windows, rename tự từ chối đích do tiến trình khác tạo ra.
             temporary.rename(target)
         else:
             os.link(temporary, target)
@@ -49,7 +49,7 @@ def _save_new(target, values):
 
 
 def edit_config(parent, current_path: str) -> str | None:
-    """Open a modal editor and return the path of the newly saved client config."""
+    """Mở cửa sổ soạn thảo và trả về đường dẫn cấu hình vừa lưu."""
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
@@ -60,7 +60,7 @@ def edit_config(parent, current_path: str) -> str | None:
         try:
             values = load_config(starting_path, "client")
         except (BackupError, OSError, ValueError) as exc:
-            load_error = str(exc)
+            load_error = describe(exc)
 
     window = tk.Toplevel(parent)
     window.title("Cấu hình máy khách")
@@ -90,7 +90,7 @@ def edit_config(parent, current_path: str) -> str | None:
         try:
             loaded = load_config(name, "client")
         except (BackupError, OSError, ValueError) as exc:
-            messagebox.showerror("Không đọc được cấu hình", str(exc), parent=window)
+            messagebox.showerror("Không đọc được cấu hình", describe(exc), parent=window)
             return
         for key, value in loaded.items():
             fields[key].set(value)
@@ -174,7 +174,7 @@ def edit_config(parent, current_path: str) -> str | None:
         try:
             result = _save_new(name, edited)
         except (BackupError, OSError, ValueError) as exc:
-            messagebox.showerror("Chưa lưu được cấu hình", str(exc), parent=window)
+            messagebox.showerror("Chưa lưu được cấu hình", describe(exc), parent=window)
             return
         window.destroy()
 

@@ -23,7 +23,7 @@ class Session:
     def receive(self):
         result = receive(self.process.stdout, self.timeout)
         if result.get("ok") is not True:
-            raise BackupError(result.get("error", "Server returned an invalid response"), result.get("code", 1))
+            raise BackupError(result.get("error", "Máy chủ trả về phản hồi không hợp lệ"), result.get("code", 1))
         return result
 
 
@@ -32,7 +32,7 @@ class SSHTransport:
         self.cfg = cfg
         for key in ("SSH_IDENTITY", "SSH_KNOWN_HOSTS"):
             if not checked_path(cfg[key]).is_file():
-                raise BackupError(f"{key} must be a regular file", 2)
+                raise BackupError(f"{key} phải là một tệp thường", 2)
         self.target = f'{cfg["SSH_USER"]}@{cfg["SSH_HOST"]}'
 
     def ssh(self):
@@ -58,9 +58,9 @@ class SSHTransport:
                 try:
                     status = process.wait(timeout=10)
                 except subprocess.TimeoutExpired as exc:
-                    raise BackupError("SSH control process did not exit", 4) from exc
+                    raise BackupError("Tiến trình SSH điều khiển không kết thúc", 4) from exc
                 if status:
-                    raise BackupError(f"SSH control process failed (exit {status})", 4)
+                    raise BackupError(f"Kết nối SSH điều khiển thất bại (mã {status})", 4)
             finally:
                 if process.poll() is None:
                     process.terminate()
@@ -97,6 +97,6 @@ class SSHTransport:
                                     stdout=sys.stderr, stderr=sys.stderr,
                                     timeout=self.cfg["TIMEOUT_SECONDS"], check=False)
         except subprocess.TimeoutExpired as exc:
-            raise BackupError("Rsync transfer timed out; staging was not published", 4) from exc
+            raise BackupError("Truyền rsync quá thời gian chờ, chưa công bố phiên", 4) from exc
         if result.returncode:
-            raise BackupError(f"Rsync transfer failed (exit {result.returncode})", 4)
+            raise BackupError(f"Truyền dữ liệu bằng rsync thất bại (mã {result.returncode})", 4)

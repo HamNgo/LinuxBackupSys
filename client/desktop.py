@@ -1,4 +1,4 @@
-"""Vietnamese desktop client. All data operations go through the existing CLI."""
+"""Giao diện tiếng Việt. Mọi thao tác dữ liệu đều đi qua CLI sẵn có."""
 from __future__ import annotations
 
 import datetime as dt
@@ -13,7 +13,7 @@ import tkinter as tk
 from tkinter import filedialog, font, ttk
 from tkinter.scrolledtext import ScrolledText
 
-from common.core import BackupError, checked_path, check_id, load_config, read_json, relative_path, write_json
+from common.core import BackupError, checked_path, check_id, describe, is_read_only, load_config, read_json, relative_path, write_json
 
 
 DEFAULT_CONFIG = "/etc/linux-backup/backup.conf"
@@ -24,8 +24,18 @@ VIEWS = ("Bản sao lưu", "Lịch sử", "Thời hạn lưu")
 OPERATIONS = dict(backup="Sao lưu", restore="Khôi phục", verify="Xác minh",
                   status="Đọc danh sách", cleanup="Kiểm tra thời hạn", history="Xem lịch sử")
 OPERATIONS["list-files"] = "Duyệt phiên"
+OPERATIONS["cleanup-delete"] = "Xóa bản hết hạn"
 STATES = dict(success="Thành công", failed="Thất bại", started="Bắt đầu",
-              verified="Đã đối chiếu", skipped="Đã bỏ qua")
+              verified="Đã đối chiếu", skipped="Đã bỏ qua", corrupt="Dòng hỏng",
+              unfinished="Chưa hoàn tất")
+PUBLISHED = {True: "Có", False: "Không", "unknown": "Chưa rõ", "partial": "Một phần"}
+# Tk không kèm bản tiếng Việt cho hộp thoại có sẵn nên tự khai báo ở đây.
+DIALOG_TEXT = {
+    "&Cancel": "Hủy", "&OK": "Đồng ý", "&Open": "Mở", "&Save": "Lưu", "Open": "Mở", "Save As": "Lưu thành",
+    "&Directory:": "Thư mục:", "&Selection:": "Đã chọn:", "Choose Directory": "Chọn thư mục",
+    "File &name:": "Tên tệp:", "File &names:": "Tên tệp:", "Files of &type:": "Loại tệp:",
+    "Show &Hidden Directories": "Hiện thư mục ẩn", "Show &Hidden Files and Directories": "Hiện tệp ẩn",
+}
 
 
 def run_cli(config_path, args):
@@ -33,14 +43,104 @@ def run_cli(config_path, args):
         [sys.executable, str(REPO / "common" / "cli.py"), "--config", config_path, *args],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode:
-        raise BackupError(result.stderr.strip() or f"Lệnh kết thúc với mã {result.returncode}", result.returncode)
+        raise BackupError(error_text(result.stderr) or f"Lệnh kết thúc với mã {result.returncode}", result.returncode)
     try:
         payload = json.loads(result.stdout)
     except ValueError as exc:
-        raise BackupError("CLI trả về kết quả không đọc được.") from exc
+        raise BackupError("Không đọc được kết quả trả về.") from exc
     if not isinstance(payload, dict):
-        raise BackupError("CLI trả về kết quả không đúng định dạng.")
+        raise BackupError("Kết quả trả về không đúng định dạng.")
     return payload
+
+
+# Lỗi thường gặp khi thiết lập hai máy: (đoạn thông báo gốc, gợi ý cách xử lý).
+HINTS = (
+    ("Permission denied (publickey", "Máy chủ từ chối khóa SSH. Kiểm tra SSH_USER, SSH_IDENTITY và authorized_keys."),
+    ("REMOTE HOST IDENTIFICATION HAS CHANGED", "Khóa của máy chủ đã đổi. Đối chiếu fingerprint trước khi sửa known_hosts."),
+    ("Host key verification failed", "Chưa xác nhận được máy chủ. Kiểm tra SSH_HOST và SSH_KNOWN_HOSTS."),
+    ("Connection refused", "Máy chủ không nhận kết nối. Kiểm tra dịch vụ SSH và SSH_PORT."),
+    ("Connection timed out", "Không tới được máy chủ. Kiểm tra mạng hoặc Tailscale và tường lửa."),
+    ("No route to host", "Không tới được máy chủ. Kiểm tra mạng hoặc Tailscale và tường lửa."),
+    ("Could not resolve hostname", "Không tìm thấy tên máy chủ. Kiểm tra SSH_HOST."),
+    ("can't open file", "Không tìm thấy chương trình trên máy chủ. Kiểm tra SERVER_PROGRAM."),
+)
+
+
+def error_text(stderr):
+    """Đưa lỗi của ứng dụng lên đầu, tách riêng thông báo gốc của SSH/rsync."""
+    lines = stderr.strip().splitlines()
+    ours = [line for line in lines if line.startswith("Lỗi:")]
+    other = [line for line in lines if not line.startswith("Lỗi:")]
+    hints = dict.fromkeys(hint for needle, hint in HINTS if needle in stderr)
+    ours += [f"Gợi ý: {hint}" for hint in hints]
+    if other:
+        ours += ["", "Thông báo gốc từ công cụ hệ thống:", *other]
+    return "\n".join(ours).strip()
+
+
+def localize_dialogs(root):
+    for source, text in DIALOG_TEXT.items():
+        root.tk.call("::msgcat::mcset", "vi", source, text)
+    root.tk.call("::msgcat::mclocale", "vi")
+
+
+def snapshot_time(snapshot_id):
+    """Thời điểm tạo phiên, lấy từ mã phiên."""
+    try:
+        moment = dt.datetime.strptime(snapshot_id[:22], "%Y%m%dT%H%M%S%fZ")
+    except (ValueError, TypeError):
+        return "—"
+    return local_time(moment.replace(tzinfo=dt.timezone.utc).isoformat())
+
+
+def group_events(events):
+    """Gộp các bản ghi của cùng một thao tác và bỏ những lần chỉ xem thành công."""
+    merged = {}
+    for number, event in enumerate(events):
+        run = event.get("run_id")
+        key = (run, event.get("operation")) if run else number
+        entry = merged.pop(key, {})
+        # Bản ghi sau bổ sung cho bản ghi trước, giá trị rỗng không đè giá trị đã có.
+        entry.update({k: v for k, v in event.items() if v is not None})
+        merged[key] = entry
+    rows = []
+    for entry in merged.values():
+        if entry.get("status") == "started":
+            entry["status"] = "unfinished"
+        result = entry.get("result") if isinstance(entry.get("result"), dict) else {}
+        entry.setdefault("snapshot_id", result.get("snapshot_id"))
+        # Nhật ký cũ còn ghi cả thao tác chỉ xem: ẩn đi, trừ khi bị lỗi.
+        operation = entry.get("operation")
+        if operation in ("status", "history", "list-files") and entry.get("status") != "failed" \
+                and is_read_only(operation):
+            continue
+        if operation == "cleanup" and result.get("dry_run"):
+            continue
+        rows.append(entry)
+    return rows
+
+
+def event_text(event):
+    result = event.get("result") if isinstance(event.get("result"), dict) else {}
+    operation, status = event.get("operation", ""), event.get("status", "")
+    published = event.get("published")
+    fields = (
+        ("Thời gian", local_time(event.get("time"))),
+        ("Thao tác", OPERATIONS.get(operation, operation)),
+        ("Kết quả", STATES.get(status, status)),
+        ("Mã phiên", event.get("snapshot_id")),
+        ("Số tệp", result.get("files")),
+        ("Dung lượng", size_text(result["bytes"]) if "bytes" in result else None),
+        ("Thư mục đích", result.get("destination") or event.get("destination")),
+        ("Vùng tạm còn lại", event.get("restore_staging")),
+        ("Số phiên đã xóa", sum(d.get("deleted", False) for d in result["decisions"])
+         if "decisions" in result else None),
+        ("Đã công bố", PUBLISHED.get(published) if status == "failed" else None),
+        ("Lỗi", event.get("error")),
+        ("Dòng trong nhật ký", event.get("line")),
+        ("Mã lần chạy", event.get("run_id")),
+    )
+    return "\n".join(f"{label}: {value}" for label, value in fields if value not in (None, ""))
 
 
 def preference_path():
@@ -75,6 +175,17 @@ def size_text(value):
     return f"{size:.1f} TiB"
 
 
+def autohide(bar):
+    """Ẩn thanh cuộn khi toàn bộ nội dung đã vừa khung."""
+    def update(first, last):
+        if float(first) <= 0 and float(last) >= 1:
+            bar.grid_remove()
+        else:
+            bar.grid()
+        bar.set(first, last)
+    return update
+
+
 def make_table(parent, columns):
     box = ttk.Frame(parent)
     box.pack(fill="both", expand=True)
@@ -88,8 +199,8 @@ def make_table(parent, columns):
     for direction, orient, row, column, sticky in (
             (tree.yview, "vertical", 0, 1, "ns"), (tree.xview, "horizontal", 1, 0, "ew")):
         bar = ttk.Scrollbar(box, orient=orient, command=direction)
-        tree.configure(**{("yscrollcommand" if row == 0 else "xscrollcommand"): bar.set})
         bar.grid(row=row, column=column, sticky=sticky)
+        tree.configure(**{("yscrollcommand" if row == 0 else "xscrollcommand"): autohide(bar)})
     tree.grid(row=0, column=0, sticky="nsew")
     return tree
 
@@ -115,6 +226,7 @@ class DesktopApp:
         self.selected = tk.StringVar(root, "Chọn một phiên trong danh sách.")
         self.location = tk.StringVar(root)
         self.origin = tk.StringVar(root)
+        localize_dialogs(root)
         root.title("LinuxBackupSys")
         root.geometry("1000x640")
         root.minsize(780, 500)
@@ -226,7 +338,7 @@ class DesktopApp:
         self.verify_button = self.button(actions, "Kiểm tra SHA-256", self.verify)
         self.verify_button.pack(side="left", padx=8)
         ttk.Label(page, textvariable=self.selected, style="Muted.TLabel").pack(side="bottom", anchor="w", pady=(10, 5))
-        self.snapshots = make_table(page, (("time", "Thời gian", 158), ("files", "Số file", 65),
+        self.snapshots = make_table(page, (("time", "Thời gian", 158), ("files", "Số tệp", 65),
                                            ("size", "Dung lượng", 84), ("check", "So với nguồn", 115)))
         self.snapshots.bind("<<TreeviewSelect>>", lambda _event: self._selection_changed())
         self.snapshots.bind("<Return>", lambda _event: self.restore())
@@ -239,10 +351,10 @@ class DesktopApp:
         self.button(row, "Nhật ký máy chủ", self.show_history).pack(side="left")
         self.button(row, "Nhật ký máy này", lambda: self.show_history(local=True)).pack(side="left", padx=6)
         ttk.Label(page, textvariable=self.history_caption, style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
-        self.event_button = self.button(page, "Chi tiết sự kiện…", self.event_details)
+        self.event_button = self.button(page, "Chi tiết thao tác…", self.event_details)
         self.event_button.pack(side="bottom", anchor="w", pady=(8, 0))
-        self.events = make_table(page, (("time", "Thời gian", 155), ("op", "Thao tác", 115),
-                                        ("state", "Kết quả", 100)))
+        self.events = make_table(page, (("time", "Thời gian", 158), ("op", "Thao tác", 130),
+                                        ("snapshot", "Bản sao lưu lúc", 158), ("state", "Kết quả", 110)))
         self.events.bind("<Return>", lambda _event: self.event_details())
         self.events.bind("<Double-1>", lambda e: self.event_details() if self.events.identify_row(e.y) else None)
         self.events.bind("<<TreeviewSelect>>", lambda _event: self._states())
@@ -252,8 +364,8 @@ class DesktopApp:
         self.button(page, "Xem trước chính sách", self.preview_cleanup).pack(anchor="w")
         ttk.Label(page, textvariable=self.retention_caption, style="Muted.TLabel", wraplength=510
                   ).pack(anchor="w", pady=(10, 8))
-        self.retention = make_table(page, (("id", "Mã phiên", 264), ("action", "Dự kiến", 72),
-                                           ("reason", "Lý do", 140)))
+        self.retention = make_table(page, (("time", "Thời gian sao lưu", 165), ("action", "Dự kiến", 72),
+                                           ("reason", "Lý do", 125), ("id", "Mã phiên", 290)))
 
     def _statusbar(self):
         area = ttk.Frame(self.main)
@@ -319,7 +431,7 @@ class DesktopApp:
         except (OSError, ValueError, BackupError) as exc:
             self.origin.set("Mở hoặc soạn cấu hình máy khách để bắt đầu.")
             self.location.set("Chưa cấu hình")
-            self.report("Cần cấu hình máy khách.", f"{path}\n{exc}", error=True)
+            self.report("Cần cấu hình máy khách.", f"{path}\n{describe(exc)}", error=True)
         else:
             self.open_view(0, load=False)
             self.origin.set(self.cfg["BACKUP_SOURCE"])
@@ -330,7 +442,7 @@ class DesktopApp:
                     pref.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                     write_json(pref, {"config": self.config_path})
                 except (ValueError, OSError, BackupError) as exc:
-                    self.details("Không thể nhớ cấu hình cho lần sau", str(exc))
+                    self.details("Không thể nhớ cấu hình cho lần sau", describe(exc))
             self.refresh()
         self._selection_changed()
 
@@ -396,7 +508,7 @@ class DesktopApp:
             code = getattr(error, "code", None)
             hint = {2: "Kiểm tra cấu hình và đường dẫn.", 3: "Kho đang bận. Hãy thử lại sau.",
                     4: "Kiểm tra SSH và kết nối tới máy chủ.",
-                    5: "Kiểm tra dữ liệu và manifest của phiên."}.get(code, "Xem chi tiết để xử lý.")
+                    5: "Kiểm tra dữ liệu và danh mục của phiên."}.get(code, "Xem chi tiết để xử lý.")
             if operation == "status":
                 self.snap_caption.set("Chưa cập nhật được danh sách.")
             self.report(f"{OPERATIONS.get(operation, operation)} thất bại. {hint}", str(error), error=True)
@@ -430,7 +542,11 @@ class DesktopApp:
             status = notice or "Đã cập nhật từ máy chủ."
             if staging:
                 status += f" Còn {len(staging)} phiên ở vùng tạm."
-            self.report(status, "\n".join(staging))
+            damaged = data.get("damaged") or []  # máy chủ bản cũ không gửi trường này
+            if damaged:
+                status += f" Có {len(damaged)} mục hỏng trong kho, xem Chi tiết."
+            self.report(status, "\n".join([*staging, *(f"{d['name']}: {d['error']}" for d in damaged)]),
+                        error=bool(damaged))
         def refresh_failed(error):
             if notice:
                 self.report(f"{notice} Chưa cập nhật được danh sách.", str(error), error=True)
@@ -452,7 +568,7 @@ class DesktopApp:
         if selection:
             sid = selection[0]
             def completed(data):
-                self.report(f"Đã kiểm tra {data['files']} file, nội dung khớp manifest của phiên.",
+                self.report(f"Đã kiểm tra {data['files']} tệp, nội dung khớp danh mục của phiên.",
                             f"{sid}\nĐối chiếu với nguồn khi sao lưu: {STATES.get(data['source_verification'], data['source_verification'])}")
             self._run(["verify", sid], "Đang kiểm tra SHA-256…", completed)
 
@@ -470,7 +586,7 @@ class DesktopApp:
         box.columnconfigure(0, weight=1)
         ttk.Label(box, text="Khôi phục bản sao", font=(self.family, 16, "bold")).grid(row=0, sticky="w")
         ttk.Label(box, text=sid, style="Muted.TLabel").grid(row=1, sticky="w", pady=(3, 14))
-        ttk.Label(box, text="File hoặc thư mục trong phiên").grid(row=2, sticky="w")
+        ttk.Label(box, text="Tệp hoặc thư mục trong phiên").grid(row=2, sticky="w")
         entry = ttk.Entry(box, width=55)
         entry.grid(row=3, column=0, sticky="ew")
         def pick():
@@ -512,7 +628,7 @@ class DesktopApp:
             if destination and checked_path(destination, exists=False).exists():
                 raise BackupError("Thư mục đích đã tồn tại. Hãy chọn một tên mới.")
         except (ValueError, OSError, BackupError) as exc:
-            self.report("Không thể khôi phục. Kiểm tra lại đường dẫn.", str(exc), error=True)
+            self.report("Không thể khôi phục. Kiểm tra lại đường dẫn.", describe(exc), error=True)
             return
         args = ["restore", snapshot_id, f"--path={path}"]
         if destination:
@@ -528,15 +644,16 @@ class DesktopApp:
         def loaded(data):
             self.events.delete(*self.events.get_children())
             self.history_rows.clear()
-            for event in reversed(data["events"]):
+            for event in reversed(group_events(data["events"])[-100:]):
                 op, status = event.get("operation", ""), event.get("status", "")
-                iid = self.events.insert("", "end", values=(local_time(event.get("time")),
-                                         OPERATIONS.get(op, op), STATES.get(status, status)))
+                iid = self.events.insert("", "end", values=(
+                    local_time(event.get("time")) if event.get("time") else "—", OPERATIONS.get(op, op),
+                    snapshot_time(event.get("snapshot_id")), STATES.get(status, status)))
                 self.history_rows[iid] = event
-            self.history_caption.set(f"{len(self.history_rows)} sự kiện gần nhất trên {place}.")
+            self.history_caption.set(f"{len(self.history_rows)} thao tác gần nhất trên {place}.")
             self.report(f"Đã đọc nhật ký {place}.")
             self._states()
-        args = ["history", "--limit", "100"]
+        args = ["history", "--limit", "1000"]
         if local:
             args.append("--local")
         self._run(args, f"Đang đọc nhật ký {place}…", loaded)
@@ -544,7 +661,7 @@ class DesktopApp:
     def event_details(self):
         selection = self.events.selection()
         if selection:
-            self.details("Chi tiết sự kiện", json.dumps(self.history_rows[selection[0]], ensure_ascii=False, indent=2))
+            self.details("Chi tiết thao tác", event_text(self.history_rows[selection[0]]))
 
     def preview_cleanup(self):
         if self.busy:
@@ -558,8 +675,9 @@ class DesktopApp:
             for row in data["decisions"]:
                 delete = row["action"] == "delete"
                 count += int(delete)
-                self.retention.insert("", "end", values=(row["snapshot_id"], "Xóa" if delete else "Giữ",
-                                      reasons.get(row["reason"], row["reason"])))
+                self.retention.insert("", "end", values=(
+                    local_time(row["completed_at"]), "Xóa" if delete else "Giữ",
+                    reasons.get(row["reason"], row["reason"]), row["snapshot_id"]))
             self.retention_caption.set(f"Thời hạn {data['retention_days']} ngày · {count} phiên dự kiến xóa.")
             self.report("Đã xem trước chính sách. Chưa xóa dữ liệu.")
         self._run(["cleanup", "--dry-run"], "Đang kiểm tra thời hạn lưu…", loaded)
